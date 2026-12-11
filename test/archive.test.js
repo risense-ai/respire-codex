@@ -11,8 +11,12 @@ import { join } from 'node:path'
 
 const id = '12345678-1234-1234-1234-123456789012'
 const next = '87654321-4321-4321-4321-210987654321'
-const read = command => ({ command, args: command === 'show' ? [id] : command === 'recall' ? ['project', '--titles', '--json'] : [] })
-const update = { command: 'update', args: [id, '--title', '项目验收已通过', '--content', '【前因】验收。【行为】核对。【后果】通过。'] }
+const read = command => ({ command, payload: command === 'show' ? { id } : command === 'recall' ? { query: 'project', top_k: 5 } : {} })
+const update = { command: 'update', payload: { id, title: '项目验收已通过', content: '【前因】验收。【行为】核对。【后果】通过。' } }
+const reply = ({ command, payload } = {}) => command === 'recall' ? { hits: [] }
+  : command === 'prompt' ? { instructions: 'Complete engine policy' }
+  : command === 'agent-config' ? { readonly: false, memory_off: false, workspace_mode: 'normal' }
+  : { id: payload?.id ?? id, content: 'verified memory body' }
 async function prime(memory) {
   for (const command of ['agent-config', 'recall', 'prompt', 'show']) await memory.run(read(command))
 }
@@ -53,7 +57,7 @@ test('the internal deadline is distinct from cancellation by the parent', async 
 })
 
 test('archive writes require a successful agent-config read first (CX-02 hard precondition)', async () => {
-  const memory = memoryTools(async () => ({ status: 'ok', summary: { id } }))
+  const memory = memoryTools(async input => reply(input))
   // recall/prompt/show alone no longer unlock writes — the mode check is executor-enforced
   for (const command of ['recall', 'prompt', 'show']) await memory.run(read(command))
   await assert.rejects(memory.run(update), /mode-unconfirmed/)
@@ -66,64 +70,67 @@ test('archive writes require a successful agent-config read first (CX-02 hard pr
 test('archive tools require policy, candidates, real write receipts and readback', async () => {
   const calls = []
   let wrongShow = true
-  const memory = memoryTools(async args => { calls.push(args); return { status: 'ok', summary: { id: args[0] === 'remember' || (args[0] === 'show' && args[1] === next && !wrongShow) ? next : id } } })
+  const memory = memoryTools(async input => {
+    calls.push(input)
+    if (input.command === 'remember' || (input.command === 'show' && input.payload.id === next && !wrongShow)) return { id: next, content: 'body' }
+    if (input.command === 'show' && input.payload.id === next) return { id, content: 'wrong body' }
+    return reply(input)
+  })
   await assert.rejects(memory.run(update), /read-before-write/)
   await prime(memory)
-  assert.ok(calls.every(args => !args.includes('--json')))
+  assert.ok(calls.every(input => input.payload && !input.args))
   const before = calls.length
-  for (const suffix of [['--importance', 'important'], ['--importance=important'], ['--importance', 'trivial'], ['--clear-parent'], ['--clear-parent=true'], ['--parent', next], ['--parent=' + next], ['--parent', ''], ['--parent=']]) {
-    await assert.rejects(memory.run({ command: 'update', args: [...update.args, ...suffix] }), /forbidden-memory-option|shown-parent-required|importance-update-forbidden/)
+  for (const payload of [{ importance: 'important' }, { importance: 'trivial' }, { clear_parent: true }, { parent_id: next }, { parent_id: '' }, { parent_id: null }]) {
+    await assert.rejects(memory.run({ command: 'update', payload: { ...update.payload, ...payload } }), /invalid-runtime-call|shown-parent-required/)
   }
   assert.equal(calls.length, before)
-  await memory.run({ command: 'update', args: [...update.args, '--parent=' + id] })
+  await memory.run({ command: 'update', payload: { ...update.payload, parent_id: id } })
   await memory.run(read('show'))
   await memory.run(update)
   assert.throws(() => memory.finish(JSON.stringify({ result: 'stored', ids: [id] })), /archive-unverified/)
   await memory.run(read('show'))
   await assert.rejects(memory.run(update), /duplicate-write/)
-  await assert.rejects(memory.run({ command: 'remember', args: ['new fact', '--title', 'title', '--parent', next] }), /shown-parent-required/)
-  await memory.run({ command: 'remember', args: ['new fact', '--title', 'title', '--parent', id] })
+  await assert.rejects(memory.run({ command: 'remember', payload: { content: 'new fact', title: 'title', parent_id: next } }), /shown-parent-required/)
+  await memory.run({ command: 'remember', payload: { content: 'new fact', title: 'title', parent_id: id } })
   assert.throws(() => memory.finish(JSON.stringify({ result: 'stored', ids: [id] })), /archive-unverified/)
-  await assert.rejects(memory.run({ command: 'show', args: [next] }), /invalid-readback/)
+  await assert.rejects(memory.run({ command: 'show', payload: { id: next } }), /invalid-readback/)
   assert.throws(() => memory.finish(JSON.stringify({ result: 'stored', ids: [id] })), /archive-unverified/)
   wrongShow = false
-  await memory.run({ command: 'show', args: [next] })
+  await memory.run({ command: 'show', payload: { id: next } })
   assert.deepEqual(memory.finish(JSON.stringify({ result: 'stored', ids: [id, next] })).records, [id, next])
   assert.deepEqual(memory.finish(JSON.stringify({ result: 'stored', ids: [] })).checkedRecords, [id, next])
-  await memory.run({ command: 'remember', args: ['process diary', '--importance', 'trivial'] })
+  await memory.run({ command: 'remember', payload: { content: 'process diary', importance: 'trivial' } })
   assert.throws(() => memory.finish(JSON.stringify({ result: 'stored', ids: [id, next] })), /archive-unverified/)
-  await memory.run({ command: 'show', args: [next] })
+  await memory.run({ command: 'show', payload: { id: next } })
   assert.deepEqual(memory.finish(JSON.stringify({ result: 'stored', ids: [] })).checkedRecords, [id, next])
 })
 
 test('archive tools reject destructive operations, secrets, plan writes and unconfirmed retries', async () => {
-  const call = async () => ({ status: 'ok', summary: { id } })
+  const call = async input => reply(input)
   const memory = memoryTools(call)
   await prime(memory)
-  await assert.rejects(memory.run({ command: 'restart', args: [] }), /invalid-memory-call/)
-  await assert.rejects(memory.run({ command: 'remember', args: ['fact', '--force'] }), /forbidden-memory-option/)
-  await assert.rejects(memory.run({ command: 'taxonomy', args: ['--ensure', 'new'] }), /forbidden-memory-option/)
-  await assert.rejects(memory.run({ command: 'agent-config', args: ['--set', 'diary_mode=verbose'] }), /forbidden-memory-option/)
-  await assert.rejects(memory.run({ ...update, args: [...update.args, 'password=hidden'] }), /secret-content/)
+  await assert.rejects(memory.run({ command: 'restart', payload: {} }), /invalid-memory-call/)
+  await assert.rejects(memory.run({ command: 'remember', payload: { content: 'fact', force: true } }), /invalid-runtime-call/)
+  await assert.rejects(memory.run({ command: 'taxonomy', payload: { ensure: 'new' } }), /invalid-runtime-call/)
+  await assert.rejects(memory.run({ command: 'agent-config', payload: { set: 'diary_mode=verbose' } }), /invalid-runtime-call/)
+  await assert.rejects(memory.run({ ...update, payload: { ...update.payload, content: 'password=hidden' } }), /secret-content/)
   const plan = memoryTools(call, { readOnly: true })
   await prime(plan)
   await assert.rejects(plan.run(update), /read-only/)
   let writes = 0
   const uncertain = memoryTools(async args => {
-    if (args[0] === 'update') { writes++; throw new Error('timeout') }
-    return call()
+    if (args.command === 'update') { writes++; throw new Error('timeout') }
+    return call(args)
   })
   await prime(uncertain)
   await assert.rejects(uncertain.run(update), /timeout/)
-  await assert.rejects(uncertain.run({ ...update, args: [...update.args, '--importance', 'important'] }), /read-before-write/)
+  await assert.rejects(uncertain.run({ ...update, payload: { ...update.payload, content: 'another fact' } }), /read-before-write/)
   assert.equal(writes, 1)
   assert.throws(() => uncertain.finish('{"result":"nothing-to-store","ids":[]}'), /archive-unconfirmed/)
 })
 
 test('an empty successful recall still permits policy reading and an authorized new fact', async () => {
-  const memory = memoryTools(async args => args[0] === 'recall'
-    ? { status: 'skip', summary: { count: 0 } }
-    : { status: 'ok', summary: { id } })
+  const memory = memoryTools(async input => reply(input))
   await prime(memory)
   await memory.run(update)
   await memory.run(read('show'))
@@ -136,7 +143,7 @@ test('background worker reads the exact turn, exposes a memory tool and verifies
   let input
   const reads = []
   const result = await archiveTurn({ session_id: 'parent', turn_id: 'target', cwd: process.cwd(), model: 'inherited-model' }, {
-    call: async () => ({ status: 'ok', summary: { id } }),
+    call: async input => reply(input),
     connect: options => ({
       notify() {}, close() { closed = true }, exited: new Promise(() => {}),
       async request(method, params) {
@@ -215,7 +222,7 @@ test('Stop releases its state lock, records failure and never retries a replay',
   const running = new Promise(resolve => { started = resolve })
   const wait = new Promise(resolve => { release = resolve })
   let archives = 0
-  const options = { dataDir, call: async () => ({ status: 'ok', details: [] }), archive: async () => { archives++; started(); await wait; throw Object.assign(new Error('codex-request-failed'), { method: 'thread/turns/list', rpcCode: -32602, cause: { message: 'private upstream content' } }) } }
+  const options = { dataDir, call: async () => ({ hits: [] }), archive: async () => { archives++; started(); await wait; throw Object.assign(new Error('codex-request-failed'), { method: 'thread/turns/list', rpcCode: -32602, cause: { message: 'private upstream content' } }) } }
   await handleHook(event, options)
   const stop = { ...event, hook_event_name: 'Stop' }
   const work = handleHook(stop, options)
@@ -268,7 +275,7 @@ function segmentedFixture(items, { failExtraction = false, abortDuringExtraction
     run: () => archiveTurn({session_id:'parent',turn_id:'target',cwd:process.cwd()},{
       signal:controller.signal,
       onProgress: async value => stages.push(value),
-      call:async args => { memoryCalls.push(args[0]); return {status:'ok',summary:{id}} },
+      call:async input => { memoryCalls.push(input.command); return reply(input) },
       connect: value => {
         options=value
         return { notify(){},close(){},exited:new Promise(()=>{}), async request(method,params){
@@ -345,7 +352,7 @@ test('Stop persists bounded progress and known IDs after a failed extraction or 
   const event={session_id:'progress',turn_id:'one',cwd:process.cwd(),prompt:'project',hook_event_name:'UserPromptSubmit'}
   const progress={stage:'extracting',chunks:3,extractedChunks:1,coverage:'partial'}
   const failure={status:'failed',type:'httpConnectionFailed',httpStatus:502}
-  const options={dataDir,call:async()=>({status:'ok',details:[]}),archive:async(event,{onProgress})=>{
+  const options={dataDir,call:async()=>({hits:[]}),archive:async(event,{onProgress})=>{
     await onProgress(progress)
     const state=JSON.parse(await readFile(join(dataDir,'sessions',keyOf('progress')+'.json'),'utf8'))
     assert.deepEqual(state.turns[keyOf('one')].archive.progress,progress)
@@ -365,7 +372,7 @@ test('segmented archival requires original long user evidence before writing', a
   const items=[{type:'userMessage',content:[{type:'text',text:'Do not deploy. '.repeat(20000)}]},{type:'agentMessage',text:'Proposal only.'}]
   let settings, finalPayload, realWrites=0
   const result=await archiveTurn({session_id:'p',turn_id:'t',cwd:process.cwd()},{
-    call:async args=>{if(args[0]==='update')realWrites++;return {status:'ok',summary:{id}}},
+    call:async input=>{if(input.command==='update')realWrites++;return reply(input)},
     connect:options=>({
       notify(){},close(){},exited:new Promise(()=>{}),
       async request(method,params){
@@ -408,7 +415,7 @@ test('archive cancellation reaches an in-flight memory command', async () => {
   let receivedSignal
   let stopped=false
   const call=async (args, options)=>{
-    if(args[0]!=='update')return {status:'ok',summary:{id}}
+    if(args.command!=='update')return reply(args)
     receivedSignal=options?.signal
     controller.abort()
     if(!receivedSignal)throw new Error('missing-call-signal')
@@ -473,38 +480,38 @@ test('late extraction notifications cannot complete the next extraction before i
 })
 
 test('diary reads are bounded and never count as verified main-memory evidence', async () => {
-  let args
+  let request
   const memory = memoryTools(async input => {
-    args = input
-    return input[0].startsWith('diary-')
-      ? { status: 'ok', details: { items: [{ source_id: id, text: '建议切换认证方式', evidence_state: 'reference' }] } }
-      : { status: 'ok', summary: { id } }
+    request = input
+    return input.command.startsWith('diary-')
+      ? { items: [{ source_id: id, text: '建议切换认证方式', evidence_state: 'reference' }], semantic_ready: false, truncated: false }
+      : reply(input)
   })
   for (const command of ['agent-config', 'recall', 'prompt']) await memory.run(read(command))
-  const doc = await memory.run({ command: 'diary-search', args: ['认证'] })
-  assert.deepEqual(args, ['diary-search', '认证', '--limit', '5', '--max-chars', '4000', '--mode', 'hybrid'])
-  assert.equal(doc.details.items[0].evidence_state, 'reference')
-  await memory.run({ command: 'diary-fragment', args: [id, 'd1.0.80.full-version-locator'] })
-  assert.deepEqual(args, ['diary-fragment', id, 'd1.0.80.full-version-locator', '--neighbors', '0', '--max-chars', '4000'])
+  const doc = await memory.run({ command: 'diary-search', payload: { query: '认证' } })
+  assert.deepEqual(request, { command: 'diary-search', payload: { query: '认证', limit: 5, max_chars: 4000, mode: 'hybrid' } })
+  assert.equal(doc.items[0].evidence_state, 'reference')
+  const fragment = { command: 'diary-fragment', payload: { source_id: id, fragment_id: 'd1.0.80.full-version-locator' } }
+  await memory.run(fragment)
+  assert.deepEqual(request, { command: 'diary-fragment', payload: { ...fragment.payload, neighbors: 0, max_chars: 4000 } })
   await assert.rejects(memory.run(update), /read-before-write/)
   await memory.run(read('show'))
   await memory.run(update)
-  await memory.run({ command: 'diary-fragment', args: [id, 'd1.0.80.full-version-locator'] })
+  await memory.run(fragment)
   assert.throws(() => memory.finish(JSON.stringify({ result: 'stored', ids: [id] })), /archive-unverified/)
   await memory.run(read('show'))
   assert.deepEqual(memory.finish(JSON.stringify({ result: 'stored', ids: [id] })).records, [id])
-  await memory.run({ command: 'diary-search', args: ['😀'.repeat(500)] })
-  await assert.rejects(memory.run({ command: 'diary-search', args: ['😀'.repeat(501)] }), /bounded-diary-query/)
-  await assert.rejects(memory.run({ command: 'diary-search', args: ['认证', '--max-chars', '999999'] }), /bounded-diary/)
-  await assert.rejects(memory.run({ command: 'diary-fragment', args: [id, 'part', '--neighbors', '99'] }), /bounded-diary/)
-  let calls = 0
-  const unsupported = memoryTools(async () => { calls++; throw new Error('diary-unsupported') })
-  for (const command of ['diary-search', 'diary-fragment']) {
-    await assert.rejects(unsupported.run({ command, args: command === 'diary-search' ? ['认证'] : [id, 'part'] }), /diary-unsupported/)
+  await memory.run({ command: 'diary-search', payload: { query: '😀'.repeat(500) } })
+  for (const payload of [{ query: '😀'.repeat(501) }, { query: '认证', max_chars: 999999 }]) {
+    await assert.rejects(memory.run({ command: 'diary-search', payload }), /bounded-diary/)
   }
+  await assert.rejects(memory.run({ ...fragment, payload: { ...fragment.payload, neighbors: 99 } }), /bounded-diary/)
+  let calls = 0
+  const unsupported = memoryTools(async () => { calls++; throw Object.assign(new Error('Runtime returned HTTP 404'), { status: 404 }) })
+  for (const input of [{ command: 'diary-search', payload: { query: '认证' } }, fragment]) await assert.rejects(unsupported.run(input), /diary-unsupported/)
   assert.equal(calls, 1)
-});
+})
 test('unexpected oversized diary responses fail closed instead of flooding model context', async () => {
-  const memory = memoryTools(async () => ({status:'ok',details:{items:[{text:'x'.repeat(9000)}]}}));
-  await assert.rejects(memory.run({command:'diary-search',args:['query']}), /diary-output-too-large/);
-});
+  const memory = memoryTools(async () => ({ items: [{ text: 'x'.repeat(9000) }] }))
+  await assert.rejects(memory.run({ command: 'diary-search', payload: { query: 'query' } }), /diary-output-too-large/)
+})

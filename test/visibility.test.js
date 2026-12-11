@@ -11,7 +11,7 @@ const id = '12345678-1234-1234-1234-123456789012'
 const hit = { id, title: '项目使用中文提交', score: 0.8 }
 const base = { session_id: 'visibility', turn_id: 'first', cwd: process.cwd(), prompt: '项目约定是什么', hook_event_name: 'UserPromptSubmit' }
 const text = output => output.hookSpecificOutput?.additionalContext ?? ''
-async function setup(t, response = { status: 'ok', details: [hit] }) {
+async function setup(t, response = { hits: [{ memory: hit, score: hit.score }] }) {
   const dataDir = await mkdtemp(join(tmpdir(), 'respire-visibility-'))
   t.after(() => rm(dataDir, { recursive: true, force: true }))
   return { dataDir, settingsFile: join(dataDir, 'settings.json'), call: async () => response, showStatus: true }
@@ -70,14 +70,17 @@ test('optional hints defer to strict output formats and empty writes stay skippe
 })
 test('visible recall counts only safe delivered candidates and distinguishes empty from unavailable', async t => {
   for (const [response, expected] of [
-    [{ status: 'ok', details: [hit, { ...hit, title: 'password=hidden' }] }, /Memory: 1 found/],
-    [{ status: 'skip', summary: { count: 0 } }, /Memory: no match/],
-    [{ status: 'skip', summary: { reason: 'paused' } }, /Memory: skipped/],
+    [{ hits: [hit, { ...hit, title: 'password=hidden' }].map(memory => ({ memory, score: hit.score })) }, /Memory: 1 found/],
+    [{ hits: [] }, /Memory: no match/],
+    [{ status: 'skip', summary: { reason: 'paused' } }, /Memory: skipped \(paused\)/],
+    [{ status: 'skip' }, /Memory: skipped/],
+    [{ status: 'skip', summary: { reason: 'paused' }, hits: [] }, /Memory: skipped \(paused\)/],
     [{ status: 'fail' }, /Memory: unavailable/],
   ]) {
     const output = text(await handleHook(base, await setup(t, response)))
     assert.match(output, expected)
     assert.doesNotMatch(output, /password=hidden/)
+    if (response.status === 'skip') assert.match(output, /recall skipped/)
   }
 })
 test('prior storage requires nonempty written IDs and readback of every written ID', async t => {

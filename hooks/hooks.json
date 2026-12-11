@@ -1,7 +1,7 @@
 {
-  "description": "Respire uses the existing host rsrs runtime; review these hooks before trusting them.",
+  "description": "Respire connects directly to Runtime /v1/*; review these hooks before trusting them.",
   "hooks": {
-    "PreToolUse": [{ "matcher": "Bash|mcp__.*__memory_(remember|update)", "hooks": [{
+    "PreToolUse": [{ "matcher": "^(?:functions\\.)?(?:Bash|shell|shell_command|exec_command|mcp__.*__memory_(?:remember|update|attach|extract|forget|restore))$", "hooks": [{
       "type": "command",
       "command": "node -e \"import(require('node:url').pathToFileURL(process.env.PLUGIN_ROOT+'/lib/hook.js')).then(m=>m.main({eventName:'PreToolUse'}))\"",
       "timeout": 10,
