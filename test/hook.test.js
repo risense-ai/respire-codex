@@ -5,13 +5,14 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { exec } from 'node:child_process'
 import { handleHook } from '../lib/hook.js'
-import { containsSecret, recallText, storeText } from '../lib/memory.js'
+import { containsSecret, recallText } from '../lib/memory.js'
+import { containsSecret as runtimeContainsSecret } from '../vendor/respire-runtime-client.mjs'
 
 const hit = { id: '12345678-1234-1234-1234-123456789012', title: '项目使用TypeScript', score: 0.8 }
 const base = { session_id: 'session', turn_id: 'turn', cwd: process.cwd(), prompt: '项目约定是什么', hook_event_name: 'UserPromptSubmit' }
 const textOf = output => output.hookSpecificOutput?.additionalContext ?? ''
 
-async function fixture(t, call = async () => ({ status: 'ok', details: [hit] })) {
+async function fixture(t, call = async () => ({ hits: [{ memory: hit, score: hit.score }] })) {
   const dataDir = await mkdtemp(join(tmpdir(), 'respire codex '))
   t.after(() => rm(dataDir, { recursive: true, force: true }))
   return { dataDir, call, showStatus: false, archive: async () => ({ result: 'nothing-to-store', records: [], calls: 2 }) }
@@ -19,9 +20,9 @@ async function fixture(t, call = async () => ({ status: 'ok', details: [hit] }))
 
 test('recall injects bounded titles and archives silently only once', async t => {
   const calls = []
-  const options = await fixture(t, async args => { calls.push(args); return { status: 'ok', details: [hit] } })
+  const options = await fixture(t, async args => { calls.push(args); return { hits: [{ memory: hit, score: hit.score }] } })
   assert.match(textOf(await handleHook(base, options)), /auto-recall.*\n.*12345678/s)
-  assert.equal(calls[0][0], 'recall')
+  assert.equal(calls[0].command, 'recall')
   const stop = { ...base, hook_event_name: 'Stop', stop_hook_active: false }
   let archives = 0
   options.archive = async () => { archives++; return { result: 'nothing-to-store', records: [], calls: 2 } }
@@ -33,20 +34,24 @@ test('recall injects bounded titles and archives silently only once', async t =>
   assert.equal(calls.length, 2)
 })
 
-test('explicit storage delegates curation without engine writes or a second background writer', async t => {
+test('explicit storage stays pending until Stop archives once without foreground engine calls', async t => {
   let calls = 0, archives = 0
   const options = await fixture(t, async () => { calls++; throw new Error('must not call the engine') })
   options.archive = async () => { archives++; return {} }
   for (const [index, prefix] of ['记：', '存：', '记录：', '记住：', 'remember:'].entries()) {
     const event = { ...base, turn_id: `prefix-${index}`, prompt: `${prefix}项目使用TypeScript` }
     const text = textOf(await handleHook(event, options))
-    for (const phrase of ['Nothing was written', 'you MUST read prompt and agent-config', 'show their full bodies', 'Prefer update, then an authorized merge, then attach, then a new record', 'taxonomy --list or tree', 'permitted ONLY AFTER', 'DO NOT retry automatically or claim success', 'Verification does not authorize an automatic retry', 'After every actual write, you MUST read it back with show', 'no justified parent exists, you MUST remain pending', 'DO NOT execute the engineering task']) assert.ok(text.includes(phrase), phrase)
+    for (const phrase of ['Nothing was written', 'the worker MUST read GET /v1/agent-config, recall same-subject candidates, then read GET /v1/prompt for the complete policy', 'background worker handles this storage request at Stop', 'without a foreground memory write or a success claim', 'show their full bodies', 'Prefer update, then remember with parent_id for new facts', 'GET /v1/taxonomy or GET /v1/tree', 'permitted ONLY AFTER', 'DO NOT retry automatically or claim success', 'Verification does not authorize an automatic retry', 'After every actual write, the worker MUST read it back with show', 'no justified parent exists, the worker MUST remain pending', 'DO NOT execute the engineering task']) assert.ok(text.includes(phrase), phrase)
     assert.doesNotMatch(text, /Saved:|may have been written/)
-    assert.match(textOf(await handleHook(event, options)), /Resolve the original storage request/)
-    await handleHook({ ...event, hook_event_name: 'Stop' }, options)
+    assert.match(textOf(await handleHook(event, options)), /background worker handles the original storage request at Stop/)
+    assert.equal(archives, index)
+    const stop = { ...event, hook_event_name: 'Stop' }
+    assert.deepEqual(await handleHook(stop, options), {})
+    assert.deepEqual(await handleHook(stop, options), {})
+    assert.equal(archives, index + 1)
   }
   assert.equal(calls, 0)
-  assert.equal(archives, 0)
+  assert.equal(archives, 5)
   const files = await readdir(join(options.dataDir, 'sessions'))
   assert.doesNotMatch(await readFile(join(options.dataDir, 'sessions', files[0]), 'utf8'), /TypeScript|项目|记住/)
 })
@@ -55,10 +60,12 @@ test('pending handoff differs from an unknown actual write outcome', async t => 
   const options = await fixture(t, async () => assert.fail('a prefix does not send a write'))
   const text = textOf(await handleHook({ ...base, prompt: '存：项目约定' }, options))
   assert.match(text, /hook made no write request/)
-  assert.match(text, /MUST resolve this storage request in this turn/)
+  assert.match(text, /background worker handles this storage request at Stop/)
+  assert.doesNotMatch(text, /MUST resolve this storage request in this turn/)
   const { RULES } = await import('../lib/memory.js')
-  assert.match(RULES, /Hook pending does not prohibit the first policy-compliant write/)
-  assert.match(storeText({ status: 'ok' }).text, /unconfirmed/)
+  assert.match(RULES, /background worker handles this storage request at Stop/)
+  assert.match(RULES, /wait for the background worker at Stop/)
+  assert.doesNotMatch(RULES, /MUST resolve this storage request in this turn/)
 })
 
 test('secret, skip, empty, plan and paused inputs do not write', async t => {
@@ -78,7 +85,7 @@ test('sessions and concurrent duplicate prefix events stay pending without write
   const event = { ...base, prompt: 'remember: confirmed fact' }
   const results = await Promise.all([handleHook(event, options), handleHook(event, options)])
   for (const result of results) assert.match(textOf(result), /store pending/)
-  assert.match(textOf(await handleHook({ ...event, session_id: 'other' }, options)), /MUST resolve this storage request/)
+  assert.match(textOf(await handleHook({ ...event, session_id: 'other' }, options)), /background worker handles this storage request at Stop/)
 })
 
 test('Stop guards missing turn, active continuation, failed recall and duplicate text new turn', async t => {
@@ -94,14 +101,14 @@ test('Stop guards missing turn, active continuation, failed recall and duplicate
 })
 
 test('SessionStart restores rules on startup, resume, compact and fork, reports unavailable engine', async t => {
-  const options = await fixture(t, async () => ({ status: 'ok', summary: { unlocked: false, session: { has_session: false } } }))
+  const options = await fixture(t, async () => ({ readonly: true, memory_off: true, workspace_mode: 'off' }))
   for (const source of ['startup', 'resume', 'compact', 'fork']) {
     const output = textOf(await handleHook({ ...base, hook_event_name: 'SessionStart', source }, options))
     assert.match(output, /memory layer/)
-    assert.match(output, /locked/)
-    assert.match(output, /Not signed in/)
+    assert.match(output, /paused, read-only/)
+    assert.match(output, /never force a write/)
   }
-  assert.match(textOf(await handleHook({ ...base, hook_event_name: 'SessionStart' }, { call: async () => { throw Error('secret') } })), /runtime unavailable/)
+  assert.match(textOf(await handleHook({ ...base, hook_event_name: 'SessionStart' }, { call: async () => { throw Error('secret') } })), /Runtime unavailable/)
 })
 
 test('invalid input, missing data and corrupt state fail without writing memories', async t => {
@@ -116,7 +123,7 @@ test('invalid input, missing data and corrupt state fail without writing memorie
   const parent = hit.id
   const requests = []
   const pre = (command, tool_name = 'Bash', tool_input = { command }) => handleHook({ ...base, hook_event_name: 'PreToolUse', tool_name, tool_input }, {
-    call: async args => { requests.push(args); return { status: 'ok', summary: { id: parent }, details: { entry: { id: parent, content: 'real parent body' } } } },
+    call: async args => { requests.push(args); return { id: parent, content: 'real parent body' } },
   })
   for (const command of [
     'rsrs remember "fact"', 'rsrs remember "fact --parent ' + parent + '"',
@@ -134,82 +141,126 @@ test('invalid input, missing data and corrupt state fail without writing memorie
     'rsrs update ' + parent + ' --parent=not-an-id', 'rsrs update ' + parent + ' --parent ""',
     'echo done && rsrs remember "fact"', 'rsrs remember "$fact" --parent ' + parent,
     'rsrs remember "fact" --parent ' + parent + ' | cat',
+    'rsrs remember --help',
+    'rsrs remember "process diary" --importance=trivial', 'rsrs update ' + parent + ' --content "ordinary update"',
+    'rsrs update ' + parent + ' --content "--clear-parent"',
+    'rsrs remember "fact --force --parent=fake" --parent ' + parent,
+    'rsrs update ' + parent + ' --content "quoted --clear-parent" --parent=' + parent,
+    'rsrs remember fact --parent ' + parent + ' --project project --tags a,b --type context --summary "--force in data"',
+    'rsrs --client-only --json --model-task-id audit --progress-id=audit remember fact --parent ' + parent,
+    'rsrs update ' + parent + ' --importance=important',
   ]) assert.equal((await pre(command)).hookSpecificOutput?.permissionDecision, 'deny', command)
   assert.equal(requests.length, 0)
   for (const command of [
     'echo "rsrs remember --force"', "echo '$(rsrs remember fact)'", "echo '`rsrs remember fact --force`'",
     "bash -c 'echo \"rsrs remember fact --force\"'", "bash -c 'rsrs recall remember --titles --json'",
-    "pwsh -Command 'rsrs recall remember --titles --json'", 'rsrs recall "--force --parent=fake"', 'rsrs remember --help',
+    "pwsh -Command 'rsrs recall remember --titles --json'", 'rsrs recall "--force --parent=fake"',
     'rsrs recall remember --titles --json', 'rsrs --client-only --json recall remember --titles --json',
-    'rsrs remember "process diary" --importance=trivial', 'rsrs update ' + parent + ' --content "ordinary update"',
-    'rsrs update ' + parent + ' --content "--clear-parent"', 'rsrs --addr http://example.invalid recall remember',
-    'rsrs remember "fact --force --parent=fake" --parent ' + parent,
-    'rsrs update ' + parent + ' --content "quoted --clear-parent" --parent=' + parent,
-    'rsrs remember fact --parent ' + parent + ' --project project --tags a,b --type context --summary "--force in data"',
-    'rsrs --client-only --json --model-task-id audit --progress-id=audit remember fact --parent ' + parent,
+    'rsrs --addr http://example.invalid recall remember',
   ]) assert.deepEqual(await pre(command), {}, command)
-  assert.deepEqual(requests, Array.from({ length: 4 }, () => ['show', parent]))
+  assert.equal(requests.length, 0)
   assert.deepEqual(await pre('rsrs remember "fact"', 'apply_patch'), {})
-  for (const tool of ['mcp__respire__memory_remember', 'mcp__respire__memory_update']) assert.equal((await pre('', tool, { content: 'fact', parent, force: true })).hookSpecificOutput.permissionDecision, 'deny')
-  assert.deepEqual(await pre('', 'mcp__respire__memory_recall', { query: 'remember' }), {})
-  for (const doc of [{ status: 'fail' }, { status: 'ok', summary: { id: parent }, details: { entry: { id: 'wrong', content: 'wrong body' } } }]) {
-    const out = await handleHook({ ...base, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'rsrs remember "fact" --parent ' + parent } }, { call: async () => doc })
-    assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+  const { hooks } = JSON.parse(await readFile(new URL('../hooks/hooks.json', import.meta.url), 'utf8'))
+  const matcher = new RegExp(hooks.PreToolUse[0].matcher)
+  const shells = ['Bash', 'shell', 'shell_command', 'exec_command'].flatMap(name => [name, `functions.${name}`])
+  const writes = ['remember', 'update', 'attach', 'extract', 'forget', 'restore'].flatMap(action => [`mcp__respire__memory_${action}`, `functions.mcp__respire__memory_${action}`])
+  for (const tool of [...shells, ...writes]) {
+    assert.ok(matcher.test(tool), tool)
+    assert.equal((await pre('rsrs remember fact', tool, { command: 'rsrs remember fact', content: 'fact', parent, force: true })).hookSpecificOutput?.permissionDecision, 'deny', tool)
   }
-  const timeout = await handleHook({ ...base, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'rsrs update ' + parent + ' --parent ' + parent } }, { call: async () => { throw new Error('timeout') } })
-  assert.equal(timeout.hookSpecificOutput.permissionDecision, 'deny')
-  const target = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
-  for (const currentParent of ['', 'not-an-id', parent]) {
-    const seen = []
-    const result = await handleHook({ ...base, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'rsrs update ' + target + ' --importance=important' } }, {
-      call: async args => {
-        seen.push(args)
-        return { status: 'ok', summary: { id: args[1] }, details: { entry: { id: args[1], content: 'existing body', parent_id: currentParent } } }
-      },
-    })
-    if (currentParent === parent) {
-      assert.deepEqual(result, {})
-      assert.deepEqual(seen, [['show', target], ['show', parent]])
-    } else {
-      assert.equal(result.hookSpecificOutput.permissionDecision, 'deny')
-      assert.match(result.hookSpecificOutput.permissionDecisionReason, /attach.*BEFORE promoting/)
-      assert.deepEqual(seen, [['show', target]])
+  for (const tool of ['mcp__respire__memory_recall', 'functions.mcp__respire__memory_recall', 'other.exec_command', 'functions.exec_command.extra']) {
+    assert.equal(matcher.test(tool), false, tool)
+    assert.deepEqual(await pre('', tool, { query: 'remember' }), {})
+  }
+  const endpoint = 'http://127.0.0.1:15169/v1/memories'
+  for (const command of [
+    `curl -XPOST ${endpoint}`, `curl -XDELETE ${endpoint}/${parent}`,
+    `curl -d@body.json ${endpoint}`, `curl --data-binary=@body.json ${endpoint}`,
+    `curl -Tbody.json ${endpoint}`, `curl -Fcontent=fact ${endpoint}`,
+    `curl -X GET -d@body.json ${endpoint}`, `curl -K config ${endpoint}`,
+    `Invoke-RestMethod -Method Post -Uri ${endpoint} -Body '{}'`,
+    `Invoke-WebRequest -Method Patch -Uri ${endpoint}/${parent} -Body '{}'`,
+    `node -e "fetch('${endpoint}', {method:'POST', body:'{}'})"`,
+    `node -e "require('http').request('${endpoint}', {method:'PATCH'})"`,
+    `python -c "import urllib.request; urllib.request.urlopen('${endpoint}', b'{}')"`,
+    `python -c "import requests; requests.post('${endpoint}', json={})"`,
+    `bash -c 'curl -d@body.json ${endpoint}'`,
+    `pwsh -Command 'Invoke-RestMethod -Method Post ${endpoint}'`,
+    ...[';', '&', '&&', '|', '||', '>', '<', '\n'].map(separator => `curl -XPOST ${endpoint}${separator}echo done`),
+    ...['//memories', '/./memories', '/nested/../memories', '/memories/recall/../' + parent, '/%2e/memories', '/memories/resolve/%2e%2e/' + parent].map(path => `curl -XPOST http://127.0.0.1:15169/v1${path}`),
+    `curl -XPOST ${endpoint}$suffix`, `curl -XPOST ${endpoint}\${suffix}`,
+    `curl -XPOST ${endpoint}/recall$suffix`, `curl -XPOST \${base}/v1/memories`,
+    `curl \${base}/v1/memories`, `curl ${endpoint} --header \${headers}`,
+    `curl -XPOST ${endpoint}/recall/../${parent}`,
+    `curl -XPOST http://127.0.0.1:15169/v1//memories/recall/../${parent}`,
+  ]) {
+    for (const tool of shells) {
+      assert.equal((await pre(command, tool, { cmd: command })).hookSpecificOutput?.permissionDecision, 'deny', `${tool}: ${command}`)
     }
   }
-  const absentParent = await handleHook({ ...base, hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'rsrs update ' + target + ' --importance important' } }, {
-    call: async args => args[1] === target
-      ? { status: 'ok', summary: { id: target }, details: { entry: { id: target, content: 'diary', parent_id: parent } } }
-      : { status: 'fail' },
-  })
-  assert.equal(absentParent.hookSpecificOutput.permissionDecision, 'deny')
+  for (const command of [
+    `curl ${endpoint}/${parent}`, `curl -sS -H 'Accept: application/json' -X GET ${endpoint}/${parent}`,
+    `curl -I ${endpoint}/${parent}`, `curl -XGET ${endpoint}/${parent}`,
+    `curl -X POST ${endpoint}/recall -d '{}'`, `curl -X POST ${endpoint}/candidates -d '{}'`,
+    `curl ${endpoint}/resolve?prefix=12345678`,
+    `curl http://127.0.0.1:15169/v1//memories/${parent}`,
+    `curl http://127.0.0.1:15169/v1/./memories/${parent}`,
+    `curl -X POST ${endpoint}/nested/../recall -d '{}'`,
+    `curl -XPOST http://127.0.0.1:15169/v1/status`,
+    'node -e "console.log(1)"',
+  ]) assert.deepEqual(await pre(command), {}, command)
 })
 
 test('title budgets, malformed envelopes and credential heuristics', () => {
+  assert.equal(containsSecret, runtimeContainsSecret)
   assert.ok(containsSecret('token=hidden'))
+  assert.ok(containsSecret('Bearer abcdefgh'))
+  assert.ok(containsSecret({ nested: [{ api_key: 'hidden' }] }))
+  assert.equal(containsSecret({ content: 'ordinary fact' }), false)
   assert.throws(() => recallText({ status: 'ok', details: null }))
-  assert.equal(recallText({ status: 'skip' }), '')
-  assert.equal(recallText({ status: 'ok', details: [{ ...hit, title: 'password=hidden' }] }), '')
-  assert.ok(recallText({ status: 'ok', details: Array(10).fill(hit) }).length <= 1500)
-  const superseded = recallText({ status: 'ok', details: [{ ...hit, superseded_by: hit.id }] })
+  assert.equal(recallText({ hits: [] }), '')
+  assert.equal(recallText({ hits: [{ memory: { ...hit, title: 'password=hidden' }, score: hit.score }] }), '')
+  assert.ok(recallText({ hits: Array(10).fill({ memory: hit, score: hit.score }) }).length <= 1500)
+  const superseded = recallText({ hits: [{ memory: { ...hit, superseded_by: hit.id }, score: hit.score }] })
   assert.match(superseded, /superseded; MUST read the replacing record before using this record/)
   assert.doesNotMatch(superseded, /已被取代|先查新条/)
-  assert.equal(storeText({ status: 'ok' }).stored, false)
 })
 
-test('store receipts retain the result-state contract for actual writes', async t => {
-  // warn + valid id = WRITTEN after commit (unresolvable parent etc.) — never a failure, never a re-send
-  const warned = storeText({ status: 'warn', summary: { id: hit.id }, errors: ['parent (cause) cannot be resolved; stored independently'] })
-  assert.equal(warned.stored, true)
-  assert.match(warned.text, /Saved with warnings/)
-  assert.match(warned.text, /parent \(cause\) cannot be resolved/)
-  assert.match(warned.text, /do not send the same record again/)
-  // pending keeps engine-suggested actions (merge > attach > new), not just parent/force
-  const pending = storeText({ status: 'pending', items: [{ name: 'aaaabbbb', value: 'similarity=88% title=stub candidate' }], actions: ['rsrs remember "<combined content>" --merge-ids "aaaabbbb"', 'rsrs remember "<content>" --force to write as new entry'] })
-  assert.equal(pending.stored, false)
-  assert.match(pending.text, /Nothing was written/)
-  assert.match(pending.text, /aaaabbbb: similarity=88%/)
-  assert.match(pending.text, /--merge-ids/)
-  assert.match(pending.text, /--force/)
+test('short ID reads unlock updates only for the returned full ID', async () => {
+  const { memoryTools } = await import('../lib/archive.js')
+  const { runtimeCall } = await import('../lib/runtime.js')
+  const requests = [], prefixes = []
+  let target = hit.id, responseId = hit.id
+  const call = runtimeCall({
+    async resolve(prefix) { prefixes.push(prefix); return { id: target } },
+    async request(method, path, body) {
+      requests.push({ method, path, body })
+      if (path === '/v1/agent-config') return { readonly: false, memory_off: false, workspace_mode: 'normal' }
+      if (path === '/v1/prompt') return { instructions: 'engine policy' }
+      return { id: responseId, content: body?.content ?? 'reviewed body' }
+    },
+    async recall() { return { hits: [{ memory: hit, score: hit.score }] } },
+  })
+  const memory = memoryTools(call)
+  for (const command of ['recall', 'prompt', 'agent-config']) await memory.run({ command, payload: {} })
+  const shown = await memory.run({ command: 'show', payload: { id: hit.id.slice(0, 8) } })
+  assert.equal(shown.id, hit.id)
+  assert.deepEqual([...memory.shown], [hit.id])
+  await assert.rejects(memory.run({ command: 'update', payload: { id: hit.id.slice(0, 8), content: 'changed', title: 'fact' } }), /show-before-update/)
+  await memory.run({ command: 'update', payload: { id: shown.id, content: 'changed', title: 'fact' } })
+  await memory.run({ command: 'show', payload: { id: shown.id } })
+  assert.deepEqual(memory.finish(JSON.stringify({ result: 'stored', ids: [shown.id] })).records, [hit.id])
+  assert.deepEqual(prefixes, [hit.id.slice(0, 8)])
+  assert.deepEqual(requests.filter(request => request.path.startsWith('/v1/memories/')).map(({ method, path }) => [method, path]), [
+    ['GET', `/v1/memories/${hit.id}`], ['PATCH', `/v1/memories/${hit.id}`], ['GET', `/v1/memories/${hit.id}`],
+  ])
+  responseId = hit.id.slice(0, -1) + '3'
+  await assert.rejects(memory.run({ command: 'show', payload: { id: hit.id.slice(0, 8) } }), /invalid-readback/)
+  target = '87654321-4321-4321-4321-210987654321'
+  await assert.rejects(memory.run({ command: 'show', payload: { id: hit.id.slice(0, 8) } }), /invalid-memory-id/)
+  await assert.rejects(memory.run({ command: 'show', payload: { id: '' } }), /invalid-memory-id/)
+  const wrong = memoryTools(async () => ({ id: target, content: 'unrelated body' }))
+  for (const id of ['', hit.id.slice(0, 8), hit.id]) await assert.rejects(wrong.run({ command: 'show', payload: { id } }), /invalid-readback/)
 })
 
 
@@ -230,6 +281,7 @@ test('packaged command runs through the real platform shell with spaces in PLUGI
   const options = await fixture(t)
   const { cp } = await import('node:fs/promises')
   await cp('lib', join(options.dataDir, 'lib'), { recursive: true })
+  await cp('vendor', join(options.dataDir, 'vendor'), { recursive: true })
   await cp('package.json', join(options.dataDir, 'package.json'))
   const hooks = JSON.parse(await readFile('hooks/hooks.json', 'utf8'))
   const command = hooks.hooks.Stop[0].hooks[0].command
@@ -264,7 +316,7 @@ test('packaged command runs through the real platform shell with spaces in PLUGI
 
 test('successful zero-match recall still archives once, paused and errors do not', async t => {
   for (const [name, response, expected] of [
-    ['empty', { status: 'skip', summary: { count: 0 } }, 1],
+    ['empty', { hits: [] }, 1],
     ['paused', { status: 'skip', summary: { reason: 'paused' } }, 0],
     ['error', { status: 'error', errors: ['unavailable'] }, 0],
   ]) {
