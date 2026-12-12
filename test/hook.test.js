@@ -34,20 +34,24 @@ test('recall injects bounded titles and archives silently only once', async t =>
   assert.equal(calls.length, 2)
 })
 
-test('explicit storage delegates curation without engine writes or a second background writer', async t => {
+test('explicit storage stays pending until Stop archives once without foreground engine calls', async t => {
   let calls = 0, archives = 0
   const options = await fixture(t, async () => { calls++; throw new Error('must not call the engine') })
   options.archive = async () => { archives++; return {} }
   for (const [index, prefix] of ['记：', '存：', '记录：', '记住：', 'remember:'].entries()) {
     const event = { ...base, turn_id: `prefix-${index}`, prompt: `${prefix}项目使用TypeScript` }
     const text = textOf(await handleHook(event, options))
-    for (const phrase of ['Nothing was written', 'you MUST read GET /v1/prompt and GET /v1/agent-config', 'show their full bodies', 'Prefer update, then an authorized merge, then attach, then a new record', 'GET /v1/taxonomy or GET /v1/tree', 'permitted ONLY AFTER', 'DO NOT retry automatically or claim success', 'Verification does not authorize an automatic retry', 'After every actual write, you MUST read it back with show', 'no justified parent exists, you MUST remain pending', 'DO NOT execute the engineering task']) assert.ok(text.includes(phrase), phrase)
+    for (const phrase of ['Nothing was written', 'the worker MUST read GET /v1/agent-config, recall same-subject candidates, then read GET /v1/prompt for the complete policy', 'background worker handles this storage request at Stop', 'without a foreground memory write or a success claim', 'show their full bodies', 'Prefer update, then remember with parent_id for new facts', 'GET /v1/taxonomy or GET /v1/tree', 'permitted ONLY AFTER', 'DO NOT retry automatically or claim success', 'Verification does not authorize an automatic retry', 'After every actual write, the worker MUST read it back with show', 'no justified parent exists, the worker MUST remain pending', 'DO NOT execute the engineering task']) assert.ok(text.includes(phrase), phrase)
     assert.doesNotMatch(text, /Saved:|may have been written/)
-    assert.match(textOf(await handleHook(event, options)), /Resolve the original storage request/)
-    await handleHook({ ...event, hook_event_name: 'Stop' }, options)
+    assert.match(textOf(await handleHook(event, options)), /background worker handles the original storage request at Stop/)
+    assert.equal(archives, index)
+    const stop = { ...event, hook_event_name: 'Stop' }
+    assert.deepEqual(await handleHook(stop, options), {})
+    assert.deepEqual(await handleHook(stop, options), {})
+    assert.equal(archives, index + 1)
   }
   assert.equal(calls, 0)
-  assert.equal(archives, 0)
+  assert.equal(archives, 5)
   const files = await readdir(join(options.dataDir, 'sessions'))
   assert.doesNotMatch(await readFile(join(options.dataDir, 'sessions', files[0]), 'utf8'), /TypeScript|项目|记住/)
 })
@@ -56,9 +60,12 @@ test('pending handoff differs from an unknown actual write outcome', async t => 
   const options = await fixture(t, async () => assert.fail('a prefix does not send a write'))
   const text = textOf(await handleHook({ ...base, prompt: '存：项目约定' }, options))
   assert.match(text, /hook made no write request/)
-  assert.match(text, /MUST resolve this storage request in this turn/)
+  assert.match(text, /background worker handles this storage request at Stop/)
+  assert.doesNotMatch(text, /MUST resolve this storage request in this turn/)
   const { RULES } = await import('../lib/memory.js')
-  assert.match(RULES, /Hook pending does not prohibit the first policy-compliant write/)
+  assert.match(RULES, /background worker handles this storage request at Stop/)
+  assert.match(RULES, /wait for the background worker at Stop/)
+  assert.doesNotMatch(RULES, /MUST resolve this storage request in this turn/)
 })
 
 test('secret, skip, empty, plan and paused inputs do not write', async t => {
@@ -78,7 +85,7 @@ test('sessions and concurrent duplicate prefix events stay pending without write
   const event = { ...base, prompt: 'remember: confirmed fact' }
   const results = await Promise.all([handleHook(event, options), handleHook(event, options)])
   for (const result of results) assert.match(textOf(result), /store pending/)
-  assert.match(textOf(await handleHook({ ...event, session_id: 'other' }, options)), /MUST resolve this storage request/)
+  assert.match(textOf(await handleHook({ ...event, session_id: 'other' }, options)), /background worker handles this storage request at Stop/)
 })
 
 test('Stop guards missing turn, active continuation, failed recall and duplicate text new turn', async t => {

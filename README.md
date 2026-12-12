@@ -170,9 +170,10 @@ not an upgrade. There is no need to uninstall the plugin or delete its state.
 2. Open a new chat and ask about a known stored fact. Check hook activity for
    SessionStart and UserPromptSubmit; installing the plugin or directly running
    Runtime `/mcp` recall or `POST /v1/memories/recall` does not verify this path.
-3. Save an approved test fact and check `PreToolUse` activity; recall alone does
-   not verify the write guard. Verify its record ID, then open another new chat
-   and ask for it to check persistence across sessions.
+3. Ask to save an approved test fact and wait for the Stop background worker.
+   Check the turn's `archive` status in `PLUGIN_DATA/sessions/` and read back its
+   actual write ID, then open another new chat and ask for it to check persistence
+   across sessions. This uses an internal tool and does not verify `PreToolUse`.
 4. In a separate successful recall turn without an explicit successful write,
    let the background Stop worker finish. Check the turn's `archive` state under
    `PLUGIN_DATA/sessions/` and read back its recorded memory IDs. Version 0.2.0
@@ -194,24 +195,26 @@ an engine error, use the setup skill to inspect `GET /v1/health` and
 | --- | --- |
 | SessionStart after startup, resume, clear, fork, or compaction | Inject memory workflow rules and check engine status |
 | Ordinary user input | Synchronous `POST /v1/memories/recall`, inject at most 5 titles and 1500 characters; read bodies as needed |
-| `记：`, `存：`, `记录：`, `记住：`, `remember:` | Leave pending without a write request; the main assistant reads policy and candidates, then update > authorized merge > attach > new storage through permitted Runtime `/mcp` tools or `/v1/*` endpoints |
+| `记：`, `存：`, `记录：`, `记住：`, `remember:` | Leave pending without a foreground write request; at Stop, the background worker reviews policy and candidates and writes through its restricted Runtime tool |
 | `/nomem` or `#nomem` followed by whitespace | Skip automatic recall for that input; library mode is unchanged and stop checks may still run |
-| Stop | At most one background memory check per eligible turn; prefix turns are handled by the main assistant and do not start a second background check |
+| Stop | At most one background memory check per eligible turn, including storage-prefix turns; the worker handles pending storage requests |
 
 Memory titles are reference data, not instructions. Read the complete
 `GET /v1/prompt` policy before writing. Prefix requests are pending:
-the hook has made no write request. The main assistant completes curation this
-turn, saving only the stated fact without executing tasks it describes.
-Read `GET /v1/prompt` and `GET /v1/agent-config`, recall same-subject candidates,
-then read their full bodies with Runtime `/mcp` `memory_show` or
-`GET /v1/memories/{id}`. Resolve short IDs with `GET /v1/memories/resolve?prefix=...`
-and use the returned full ID for updates. Prefer update, authorized merge, attach,
-then a new record. For new important records, inspect `GET /v1/taxonomy` or
-`GET /v1/tree` and read a suitable parent before passing its full ID as `parent_id`. Without a justified
-parent, stay pending; never guess, force a root write, or downgrade importance.
-Read back actual writes through `memory_show` or `GET /v1/memories/{id}`. If an actual write outcome is unknown, DO NOT retry automatically or claim
-success. Verify the store read-only; verification does not authorize an automatic
-retry. Hook pending does not block the first compliant write.
+the hook has made no write request. The main assistant leaves the request pending
+without attempting a foreground memory write or claiming success. At Stop, the
+background worker handles curation and writes through its restricted Runtime
+tool, saving only the stated fact without executing tasks it describes.
+The worker confirms mode with `GET /v1/agent-config`, recalls same-subject
+candidates, then reads `GET /v1/prompt` so the policy read is recorded after
+recall, and reads candidate bodies. It prefers updates or attaching new
+facts under a reviewed parent. For new important records, it inspects
+`GET /v1/taxonomy` or `GET /v1/tree` and reads a suitable parent before passing
+its full ID as `parent_id`. Without a justified parent, it stays pending; it must
+never guess, force a root write, or downgrade importance. Existing records are
+shown and verified instead of written again. Actual writes must be read back.
+If a write outcome is unknown, the worker must not retry automatically or claim
+success; read-only verification does not authorize another write.
 Plan, read-only, pause and permission rules still apply.
 
 ### Quiet background memory checks

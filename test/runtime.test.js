@@ -57,11 +57,19 @@ test('policy, status, diary and query-log marking use exact v1 schemas', async t
   await call({ command: 'diary-search', payload: { query: '认证 & 中文', limit: 5, max_chars: 4000, mode: 'hybrid' } })
   await call({ command: 'diary-fragment', payload: { source_id: id, fragment_id: 'full/version?locator', neighbors: 1, max_chars: 4000 } })
   const mark = { request_id: id, ids: [id], good: true, source: 'model' }
-  await call({ command: 'query-log-mark', payload: mark })
+  const { memoryTools } = await import('../lib/archive.js')
+  await memoryTools(call).run({ command: 'query-log-mark', payload: mark })
   assert.deepEqual(requests.filter(req => req.url !== '/v1/health').map(req => req.url.split('?')[0]), ['/v1/status/light', '/v1/prompt', '/v1/agent-config', '/v1/tree', '/v1/taxonomy', '/v1/diary/search', '/v1/diary/fragment', '/v1/query-log/mark'])
   assert.equal(new URL(requests.find(req => req.url.startsWith('/v1/diary/search')).url, 'http://fixture').searchParams.get('query'), '认证 & 中文')
   assert.deepEqual(requests.at(-1).body, mark)
   const before = requests.length
+  const plan = memoryTools(call, { readOnly: true })
+  for (const input of [
+    { command: 'query-log-mark', payload: mark },
+    { command: 'remember', payload: { content: 'fact', title: 'fact', parent_id: id } },
+    { command: 'update', payload: { id, content: 'fact', title: 'fact' } },
+  ]) await assert.rejects(plan.run(input), /^Error: read-only$/)
+  assert.deepEqual(plan.commands, [])
   for (const input of [{ command: 'agent-config', payload: { set: 'normal' } }, { command: 'update', payload: { id: 'short', content: 'fact' } }, { command: 'update', payload: { id, content: 'fact', importance: 'important' } }, { command: 'update', payload: { id, content: 'fact', importance: 'trivial' } }, { command: 'remember', payload: { content: 'password=hidden' } }]) await assert.rejects(call(input))
   assert.equal(requests.length, before)
 })
