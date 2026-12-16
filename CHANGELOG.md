@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.22
+
+- Distinguish memory recall unmatched, unused, recall failure, and body read failure statuses (#16).
+
 ## 0.2.21
 
 - Migrate the documented engine install entry from the deprecated `@rsrsai/cli` package to `rsrs-cli` in the Chinese README; the `rsrs` command name and this plugin package are unchanged.
