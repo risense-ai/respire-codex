@@ -515,3 +515,35 @@ test('unexpected oversized diary responses fail closed instead of flooding model
   const memory = memoryTools(async () => ({ items: [{ text: 'x'.repeat(9000) }] }))
   await assert.rejects(memory.run({ command: 'diary-search', payload: { query: 'query' } }), /diary-output-too-large/)
 })
+
+test('M18 archive supports candidates, chain, 422 exact_revision recovery, and pending terminal receipt', async () => {
+  const seen = []
+  const memory = memoryTools(async ({ command, payload }) => {
+    seen.push({ command, payload })
+    if (command === 'recall') return { hits: [] }
+    if (command === 'candidates') return { merge: [{ entry: { id, title: 'c' } }] }
+    if (command === 'prompt') return { instructions: 'policy' }
+    if (command === 'agent-config') return { readonly: false, memory_off: false, workspace_mode: 'normal' }
+    if (command === 'show') return { id: payload.id, content: 'body', title: 't', parent_id: '22222222-2222-4222-8222-222222222222' }
+    if (command === 'chain') return { root: payload.id, nodes: [] }
+    if (command === 'remember' && !payload.exact_revision) {
+      const err = new Error('candidate_review_required (HTTP 422)')
+      err.code = 'candidate_review_required'
+      err.status = 422
+      throw err
+    }
+    return { id, content: payload.content ?? 'body' }
+  })
+  await memory.run({ command: 'agent-config', payload: {} })
+  await memory.run({ command: 'recall', payload: { query: 'fact' } })
+  await memory.run({ command: 'prompt', payload: {} })
+  await memory.run({ command: 'candidates', payload: { content: 'fact' } })
+  await memory.run({ command: 'show', payload: { id } })
+  await memory.run({ command: 'chain', payload: { id, depth: 3 } })
+  await assert.rejects(
+    memory.run({ command: 'remember', payload: { content: 'fact', title: 'Fact.', importance: 'trivial' } }),
+    err => err.code === 'candidate_review_required',
+  )
+  assert.equal(memory.uncertain, false)
+  assert.deepEqual(memory.finish(JSON.stringify({ result: 'pending', ids: [id] })).result, 'pending')
+})

@@ -176,3 +176,29 @@ test('query-log exchanges a private one-use owner proof and uses only its lease'
   await assert.rejects(remote({ command: 'query-log' }), error => error.code === 'owner_required')
   assert.equal(handshakes, 1)
 })
+
+test('M18 runtimeCall routes candidates, chain, expected_revision, and 422/503 ProblemDetails', async t => {
+  const { url, requests } = await fixture(t, (req, res) => {
+    if (req.url === '/v1/health') return res.end(JSON.stringify(health))
+    if (req.url === '/v1/memories/candidates') return res.end(JSON.stringify({ merge: [] }))
+    if (req.url === `/v1/memories/${id}/chain?depth=3`) return res.end(JSON.stringify({ root: id, nodes: [] }))
+    if (req.url === `/v1/memories/${id}` && req.method === 'PATCH') return res.end(JSON.stringify({ id, content: 'updated' }))
+    if (req.url === '/v1/memories' && req.method === 'POST') {
+      res.statusCode = 422
+      res.setHeader('Content-Type', 'application/problem+json')
+      return res.end(JSON.stringify({ code: 'candidate_review_required', detail: 'review candidates' }))
+    }
+    res.statusCode = 404
+    res.end('{}')
+  })
+  const call = runtimeCall(new RuntimeClient({ url, token: 'fixture-bearer' }))
+  await call({ command: 'candidates', payload: { content: 'fact' } })
+  await call({ command: 'chain', payload: { id, depth: 3 } })
+  await call({ command: 'update', payload: { id, content: 'updated', expected_revision: 'rev-1' } })
+  const patchReq = requests.find(r => r.method === 'PATCH' && r.url === `/v1/memories/${id}`)
+  assert.equal(patchReq.body.expected_revision, 'rev-1')
+  await assert.rejects(
+    call({ command: 'remember', payload: { content: 'fact', importance: 'trivial' } }),
+    err => err.code === 'candidate_review_required' && err.status === 422,
+  )
+})
