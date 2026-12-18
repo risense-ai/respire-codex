@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.23
+
+- Upgrade to M18 memory governance, Runtime `candidates`/`chain`/`query-log/mark`/`expected_revision` flow, and English SSOT (#20).
+
 ## 0.2.22
 
 - Distinguish memory recall unmatched, unused, recall failure, and body read failure statuses (#16).
