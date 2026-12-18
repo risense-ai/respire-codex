@@ -129,6 +129,32 @@ test('archive tools reject destructive operations, secrets, plan writes and unco
   assert.throws(() => uncertain.finish('{"result":"nothing-to-store","ids":[]}'), /archive-unconfirmed/)
 })
 
+test('归档时跳过和失败的空结果不能作为成功查重凭据', async () => {
+  for (const status of ['skip', 'fail', 'error']) {
+    let failed = false
+    const memory = memoryTools(async input => failed && input.command === 'recall' ? { status, hits: [] } : reply(input))
+    await prime(memory)
+    failed = true
+    await assert.rejects(memory.run(read('recall')), /invalid-output/)
+    await memory.run(read('prompt'))
+    await memory.run(read('show'))
+    await assert.rejects(memory.run(update), /read-before-write/)
+    assert.throws(() => memory.finish('{"result":"nothing-to-store","ids":[]}'), /archive-unconfirmed/)
+  }
+})
+
+test('归档复查模式失败不能沿用旧权限', async () => {
+  let failed = false
+  const memory = memoryTools(async input => {
+    if (failed && input.command === 'agent-config') throw new Error('timeout')
+    return reply(input)
+  })
+  await prime(memory)
+  failed = true
+  await assert.rejects(memory.run(read('agent-config')), /timeout/)
+  await assert.rejects(memory.run(update), /mode-unconfirmed/)
+})
+
 test('an empty successful recall still permits policy reading and an authorized new fact', async () => {
   const memory = memoryTools(async input => reply(input))
   await prime(memory)

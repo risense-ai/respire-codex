@@ -34,6 +34,134 @@ test('recall injects bounded titles and archives silently only once', async t =>
   assert.equal(calls.length, 2)
 })
 
+test('索引待就绪和明确禁止重试的 503 不重放，也不发起收尾补查', async t => {
+  for (const failure of [
+    { status: 503, code: 'index_pending' },
+    { status: 503, problem: { code: 'index_pending' } },
+    { status: 'fail', error: { code: 503 }, summary: { reason: 'index_pending' } },
+    { status: 503, problem: { retryable: false } },
+  ]) {
+    let reads = 0, archives = 0
+    const options = await fixture(t, async () => {
+      reads++
+      if (failure.status === 'fail') return failure
+      throw Object.assign(new Error('index pending'), failure)
+    })
+    options.archive = async () => { archives++ }
+    assert.match(textOf(await handleHook(base, options)), /Automatic recall failed/)
+    await handleHook({ ...base, hook_event_name: 'Stop' }, options)
+    assert.equal(reads, 1)
+    assert.equal(archives, 0)
+  }
+})
+
+test('自动召回首次 503 后只补查一次，恢复时只提示真实候选数', async t => {
+  let reads = 0
+  const options = await fixture(t, async () => {
+    if (++reads === 1) throw Object.assign(new Error('private'), { status: 503 })
+    return { hits: [{ memory: hit, score: hit.score }] }
+  })
+  const context = textOf(await handleHook(base, { ...options, showStatus: true }))
+  assert.equal(reads, 2)
+  assert.match(context, /Memory: 1 found/)
+  assert.doesNotMatch(context, /Automatic recall failed|private/)
+})
+
+test('持续 503 后保留失败提示，Stop 独立检查并仅归档一次', async t => {
+  const calls = []
+  const options = await fixture(t, async ({ command }) => {
+    calls.push(command)
+    if (command === 'agent-config') return { memory_off: false, readonly: false, workspace_mode: 'normal' }
+    return calls.length <= 2 ? { status: 'fail', error: { code: 503 }, hits: [] } : { hits: [] }
+  })
+  let archives = 0
+  options.archive = async (event, { call }) => {
+    archives++
+    assert.deepEqual(await call({ command: 'recall' }), { hits: [] })
+    return { result: 'nothing-to-store', records: [] }
+  }
+  assert.match(textOf(await handleHook(base, options)), /Automatic recall failed \(503\)/)
+  const stop = { ...base, hook_event_name: 'Stop' }
+  await Promise.all([handleHook(stop, options), handleHook(stop, options)])
+  assert.equal(archives, 1)
+  assert.deepEqual(calls, ['recall', 'recall', 'agent-config', 'recall'])
+  assert.match(textOf(await handleHook({ ...base, turn_id: 'next' }, { ...options, showStatus: true })), /Last save: not needed/)
+})
+
+test('复查必须确定可写，模式查询仍失败时仅留下未确认回执', async t => {
+  for (const mode of [{ memory_off: true }, { readonly: true }, { status: 'error', readonly: false, memory_off: false, workspace_mode: 'normal' }, {}, null]) {
+    const options = await fixture(t, async ({ command }) => {
+      if (command === 'recall' || !mode) throw Object.assign(new Error('private'), { code: 'timeout' })
+      return mode
+    })
+    let archives = 0
+    options.archive = async () => { archives++ }
+    await handleHook(base, options)
+    const stop = { ...base, hook_event_name: 'Stop' }
+    const output = await handleHook(stop, options)
+    const paused = mode?.memory_off || mode?.readonly
+    if (paused) assert.deepEqual(output, {})
+    else assert.match(output.systemMessage, /unconfirmed/)
+    assert.deepEqual(await handleHook(stop, options), {})
+    assert.equal(archives, 0)
+  }
+})
+
+test('拒绝访问、计划模式、敏感输入和取消均不会转入故障补查', async t => {
+  for (const [event, failure, count] of [
+    [base, { status: 403 }, 1],
+    [{ ...base, permission_mode: 'plan' }, { code: 'timeout' }, 1],
+    [{ ...base, prompt: '记：password=hidden' }, {}, 0],
+    [base, { status: 503 }, 1],
+  ]) {
+    const abort = new AbortController()
+    let calls = 0
+    const options = await fixture(t, async () => {
+      calls++
+      if (failure.status === 503) abort.abort()
+      throw failure
+    })
+    options.archive = async () => { calls++ }
+    await handleHook(event, { ...options, signal: abort.signal })
+    await handleHook({ ...event, hook_event_name: 'Stop' }, options)
+    assert.equal(calls, count)
+  }
+})
+
+test('收尾复查遇到一次 503 后恢复，成功后仍只运行一个归档任务', async t => {
+  let checks = 0, archives = 0
+  const options = await fixture(t, async ({ command }, { signal }) => {
+    if (command === 'recall') throw Object.assign(new Error('timeout'), { code: 'timeout' })
+    assert.equal(command, 'agent-config')
+    assert.ok(signal instanceof AbortSignal)
+    if (++checks === 1) throw Object.assign(new Error('unavailable'), { status: 503 })
+    return { memory_off: false, readonly: false, workspace_mode: 'normal' }
+  })
+  options.archive = async () => { archives++; return { result: 'nothing-to-store', records: [] } }
+  await handleHook(base, options)
+  const stop = { ...base, hook_event_name: 'Stop' }
+  assert.deepEqual(await handleHook(stop, options), {})
+  assert.deepEqual(await handleHook(stop, options), {})
+  assert.equal(checks, 2)
+  assert.equal(archives, 1)
+})
+
+test('归档重试白名单排除新增、更新和查询反馈，未知结果不重放', async t => {
+  for (const command of ['remember', 'update', 'query-log-mark']) {
+    let attempts = 0
+    const options = await fixture(t, async () => {
+      attempts++
+      throw Object.assign(new Error('unavailable'), { status: 503 })
+    })
+    options.archive = async (event, { call }) => call({ command })
+    await handleHook({ ...base, prompt: '记住：归档测试' }, options)
+    const stop = { ...base, hook_event_name: 'Stop' }
+    assert.match((await handleHook(stop, options)).systemMessage, /unconfirmed/)
+    assert.deepEqual(await handleHook(stop, options), {})
+    assert.equal(attempts, 1)
+  }
+})
+
 test('explicit storage stays pending until Stop archives once without foreground engine calls', async t => {
   let calls = 0, archives = 0
   const options = await fixture(t, async () => { calls++; throw new Error('must not call the engine') })
