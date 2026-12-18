@@ -58,3 +58,38 @@ test('ordinary tools retain middle evidence and use the existing direct budget',
 test('too much dialogue fails explicitly before starting model or memory operations', () => {
   assert.throws(()=>prepareArchiveContext([{type:'agentMessage',text:'x'.repeat(700000)}]), /archive-segment-limit/)
 })
+
+test('多条中短工具输出压缩首尾，单片不重复，保留中间证据和用户改口', () => {
+  for (const [count, size] of [[65, 4500], [58, 8200], [100, 7000], [60, 22000], [30, 20000]]) {
+    const items = Array.from({ length: count }, () => ({
+      type: 'commandExecution', exitCode: 1, aggregatedOutput: '开始' + '😀'.repeat(size / 4) + '中间证据' + 'x'.repeat(size / 2) + '末尾失败',
+    }))
+    const context = prepareArchiveContext([
+      { type: 'userMessage', content: [{ text: '准备上线' }] }, ...items,
+      { type: 'userMessage', content: [{ text: '改为只读' }] }, { type: 'agentMessage', text: '未部署' },
+    ])
+    assert.equal(context.chunks.length, 1)
+    assert.equal(context.coverage, 'partial')
+    const evidence = context.chunks[0]
+    assert.equal(new Set(evidence.map(item => item.source)).size, evidence.length)
+    assert.equal(evidence[0].text, '准备上线')
+    assert.equal(evidence.at(-2).text, '改为只读')
+    assert.match(evidence[1].text, /开始/)
+    assert.equal(evidence[1].exitCode, 1)
+    assert.match(evidence.at(-3).text, /末尾失败/)
+    assert.ok(evidence.every(item => item.text.isWellFormed()))
+    assert.ok(JSON.stringify(context.directPayload).length <= 256000)
+    const middle = context.fragments.find(item => item.text.includes('中间证据'))
+    assert.ok(context.directPayload.evidenceManifest.some(item => item.source === middle.source))
+    assert.deepEqual(readEvidence(context.fragments, [middle.source]), [middle])
+  }
+})
+
+test('仅接收完整包裹的 JSON，仍拒绝伪造来源及附加文本', () => {
+  const sources = [{ source: 'item-0-part-0' }]
+  const json = JSON.stringify({ facts: [], constraints: [{ text: '只读', sources: [sources[0].source] }] })
+  const fenced = '```json\n' + json + '\n```'
+  assert.deepEqual(parseExtraction(fenced, sources), JSON.parse(json))
+  assert.throws(() => parseExtraction(fenced.replace('item-0-part-0', 'unknown'), sources), /invalid-extraction/)
+  assert.throws(() => parseExtraction(fenced + ' extra', sources), /invalid-extraction/)
+})

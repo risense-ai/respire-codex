@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { exec } from 'node:child_process'
 import { handleHook } from '../lib/hook.js'
+import { keyOf, withState } from '../lib/state.js'
 import { containsSecret, recallText } from '../lib/memory.js'
 import { containsSecret as runtimeContainsSecret } from '../vendor/respire-runtime-client.mjs'
 
@@ -329,4 +330,20 @@ test('successful zero-match recall still archives once, paused and errors do not
     await handleHook({ ...event, hook_event_name: 'Stop' }, options)
     assert.equal(archives, expected, name)
   }
+})
+
+test('高频会话保留近期回执，轮换时不丢弃仍在归档的回合', async t => {
+  const options = await fixture(t)
+  await withState(options.dataDir, base.session_id, async (state, save) => {
+    state.turns[keyOf('ongoing')] = { phase: 'done', archive: { status: 'running' } }
+    for (let i = 0; i < 260; i++) state.turns[keyOf(String(i))] = { phase: 'done', archive: { status: 'completed' } }
+    await save(state)
+  })
+  await handleHook(base, options)
+  await withState(options.dataDir, base.session_id, async ({ turns }) => {
+    assert.equal(turns[keyOf('ongoing')].archive.status, 'running')
+    assert.equal(turns[keyOf('120')].archive.status, 'completed')
+    assert.equal(turns[keyOf('0')], undefined)
+    assert.equal(Object.keys(turns).length, 257)
+  })
 })

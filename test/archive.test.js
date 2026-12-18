@@ -311,6 +311,35 @@ function segmentedFixture(items, { failExtraction = false, abortDuringExtraction
   }
 }
 
+test('大量工具输出只启动一次归档，最终请求包含清单也在预算内', async () => {
+  const fixture = segmentedFixture([
+    { type: 'userMessage', content: [{ text: 'No deployment' }] },
+    ...Array.from({ length: 30 }, () => ({ type: 'commandExecution', aggregatedOutput: 'x'.repeat(20000), exitCode: 1 })),
+    { type: 'agentMessage', text: 'Acknowledged' },
+  ])
+  await fixture.run()
+  assert.equal(fixture.inputs.length, 1)
+  assert.ok(fixture.inputs[0].length <= 256000)
+  assert.match(fixture.inputs[0], /evidenceManifest/)
+  assert.deepEqual(fixture.memoryCalls, ['agent-config', 'recall', 'prompt', 'show'])
+})
+
+test('后续写入结果不明时只保留先前已回读的 ID，不重试也不记为成功', async () => {
+  const memory = memoryTools(async input => {
+    if (input.command === 'remember') throw Object.assign(new Error('private-error'), { status: 503 })
+    return reply(input)
+  })
+  for (const command of ['agent-config', 'recall', 'prompt', 'show']) await memory.run(read(command))
+  await memory.run(update)
+  assert.deepEqual([...memory.verified], [])
+  await memory.run(read('show'))
+  await assert.rejects(memory.run({ command: 'remember', payload: { content: 'process', importance: 'trivial' } }), /private-error/)
+  assert.deepEqual([...memory.verified], [id])
+  assert.throws(() => memory.finish(JSON.stringify({ result: 'stored', ids: [id] })), /archive-unconfirmed/)
+  assert.deepEqual(memory.failure, { command: 'remember', httpStatus: 503 })
+  assert.equal(memory.commands.filter(name => name === 'remember').length, 1)
+})
+
 test('segmented archival cannot finish without reviewing original user evidence', async () => {
   const items = [{ type: 'userMessage', content: [{ type: 'text', text: 'User authorization boundary. '.repeat(11000) }] }, { type: 'agentMessage', text: 'Acknowledged.' }]
   for (const receiptResult of ['already-stored', 'nothing-to-store']) {
@@ -356,7 +385,7 @@ test('Stop persists bounded progress and known IDs after a failed extraction or 
     await onProgress(progress)
     const state=JSON.parse(await readFile(join(dataDir,'sessions',keyOf('progress')+'.json'),'utf8'))
     assert.deepEqual(state.turns[keyOf('one')].archive.progress,progress)
-    throw Object.assign(new Error('invalid-extraction'),{archiveProgress:progress,archiveRecords:[id],archiveFailure:failure,cause:{message:'token=private-upstream-text'}})
+    throw Object.assign(new Error('invalid-extraction'),{archiveProgress:progress,archiveRecords:[id],archiveCheckedRecords:[id],archiveFailure:failure,cause:{message:'token=private-upstream-text'}})
   }}
   await handleHook(event,options)
   await handleHook({...event,hook_event_name:'Stop'},options)
@@ -364,6 +393,7 @@ test('Stop persists bounded progress and known IDs after a failed extraction or 
   assert.equal(state.turns[keyOf('one')].archive.status,'unconfirmed')
   assert.deepEqual(state.turns[keyOf('one')].archive.progress,progress)
   assert.deepEqual(state.turns[keyOf('one')].archive.records,[id])
+  assert.deepEqual(state.turns[keyOf('one')].archive.checkedRecords,[id])
   assert.deepEqual(state.turns[keyOf('one')].archive.failure,failure)
   assert.ok(!JSON.stringify(state).includes('private-upstream-text'))
 })
@@ -546,4 +576,39 @@ test('M18 archive supports candidates, chain, 422 exact_revision recovery, and p
   )
   assert.equal(memory.uncertain, false)
   assert.deepEqual(memory.finish(JSON.stringify({ result: 'pending', ids: [id] })).result, 'pending')
+})
+
+test('写入前预算耗尽不伪造未知写入，已回读记录仍可核对', async () => {
+  let writes = 0
+  const memory = memoryTools(async input => {
+    if (input.command === 'update') writes++
+    return reply(input)
+  })
+  await prime(memory)
+  await memory.run(update)
+  await memory.run(read('show'))
+  while (memory.commands.length < 24) await memory.run(read('show'))
+  const another = { ...update, payload: { ...update.payload, content: 'changed' } }
+  await assert.rejects(memory.run(another), /archive-budget-pending/)
+  assert.equal(memory.uncertain, false)
+  assert.equal(writes, 1)
+  assert.deepEqual(memory.verified, [id])
+})
+
+test('候选复核后带修订写入成功，不残留先前的 422 诊断', async () => {
+  const memory = memoryTools(async input => {
+    if (input.command === 'remember' && !input.payload.exact_revision) {
+      throw Object.assign(new Error('candidate_review_required'), { status: 422 })
+    }
+    return reply(input)
+  })
+  await prime(memory)
+  const payload = { content: 'fact', importance: 'trivial' }
+  await assert.rejects(memory.run({ command: 'remember', payload }), /candidate_review_required/)
+  assert.deepEqual(memory.failure, { command: 'remember', httpStatus: 422 })
+  await memory.run({ command: 'candidates', payload: { content: 'fact' } })
+  await memory.run({ command: 'remember', payload: { ...payload, exact_revision: 'r1' } })
+  await memory.run(read('show'))
+  assert.equal(memory.failure, undefined)
+  assert.equal(memory.finish(JSON.stringify({ result: 'stored', ids: [id] })).result, 'stored')
 })
