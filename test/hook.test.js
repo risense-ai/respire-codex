@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { exec } from 'node:child_process'
 import { handleHook } from '../lib/hook.js'
+import { archiveTurn } from '../lib/archive.js'
+import { keyOf } from '../lib/state.js'
 import { containsSecret, recallText } from '../lib/memory.js'
 import { containsSecret as runtimeContainsSecret } from '../vendor/respire-runtime-client.mjs'
 
@@ -17,6 +19,89 @@ async function fixture(t, call = async () => ({ hits: [{ memory: hit, score: hit
   t.after(() => rm(dataDir, { recursive: true, force: true }))
   return { dataDir, call, showStatus: false, archive: async () => ({ result: 'nothing-to-store', records: [], calls: 2 }) }
 }
+
+test('Stop completes pending pre-submission failures and persists only safe phases for unknown commits', async t => {
+  for (const stage of ['connect_health', 'prewrite_health', 'queue_timeout', 'receipt_not_found', 'commit_unknown', 'unsafe phase', 'recovery_show']) {
+    const calls = []
+    const options = await fixture(t, async input => {
+      calls.push(input)
+      if (input.command === 'agent-config') return { readonly: false, memory_off: false, workspace_mode: 'normal' }
+      if (input.command === 'recall') return { hits: [] }
+      if (input.command === 'prompt') return { instructions: 'policy' }
+      if (stage === 'recovery_show') {
+        if (input.command === 'receipt') return { outcome: 'committed', memory_id: hit.id }
+        if (input.command === 'show' && calls.some(call => call.command === 'receipt')) {
+          throw Object.assign(new Error('readback unavailable'), { status: 503 })
+        }
+      }
+      if (input.command === 'show') return { id: hit.id, content: 'body' }
+      if (input.command === 'receipt') throw Object.assign(new Error('private receipt text'), { status: stage === 'receipt_not_found' ? 404 : 503 })
+      if (input.command === 'update') throw Object.assign(new Error('private write text'), {
+        status: 503, phase: stage.endsWith('_health') ? stage : 'request', serverPhase: stage === 'recovery_show' ? 'commit_unknown' : stage,
+      })
+      assert.fail('unexpected command')
+    })
+    let toolFailure
+    options.archive = (event, args) => archiveTurn(event, { ...args, connect: handlers => ({
+      notify() {}, close() {}, exited: new Promise(() => {}),
+      async request(method, params) {
+        if (method === 'config/read') return { config: {} }
+        if (method === 'thread/read') return { thread: {} }
+        if (method === 'thread/turns/list') return { data: [{ id: base.turn_id, items: params.itemsView === 'full' ? [{ type: 'agentMessage', text: 'Checked task' }] : [] }], nextCursor: null }
+        if (method === 'thread/start') return { thread: { id: 'worker' } }
+        if (method === 'turn/start') {
+          for (const command of ['agent-config', 'recall', 'prompt', 'show', 'update']) {
+            const payload = command === 'show' ? { id: hit.id } : command === 'recall' ? { query: 'task' } : command === 'update' ? { id: hit.id, title: 'Fact', content: 'Fact' } : {}
+            const response = await handlers.onRequest({ method: 'item/tool/call', params: { tool: 'respire_memory', arguments: { command, payload } } })
+            if (command === 'update') toolFailure = response
+            else assert.equal(response.success, true)
+          }
+          handlers.onNotification({ method: 'item/completed', params: { item: { type: 'agentMessage', text: '{"result":"pending","ids":[]}' } } })
+          handlers.onNotification({ method: 'turn/completed', params: { turn: { status: 'completed' } } })
+        }
+        return {}
+      },
+    }) })
+    await handleHook(base, options)
+    const result = await handleHook({ ...base, hook_event_name: 'Stop' }, options)
+    const state = JSON.parse(await readFile(join(options.dataDir, 'sessions', `${keyOf(base.session_id)}.json`), 'utf8'))
+    const archive = state.turns[keyOf(base.turn_id)].archive
+    assert.equal(toolFailure.success, false)
+    const definitive = !['commit_unknown', 'unsafe phase', 'recovery_show'].includes(stage)
+    if (definitive) {
+      assert.deepEqual(result, {})
+      assert.equal(archive.status, 'completed')
+      assert.equal(archive.result, 'pending')
+      assert.match(toolFailure.contentItems[0].text, /No write was committed/)
+      assert.ok(toolFailure.contentItems[0].text.includes(stage === 'queue_timeout' ? 'request' : stage))
+      assert.ok(toolFailure.contentItems[0].text.includes('{"result":"pending","ids":[]}'))
+    } else {
+      assert.equal(archive.status, 'unconfirmed')
+      if (stage === 'recovery_show') {
+        assert.equal(calls.filter(call => call.command === 'show').length, 2)
+        assert.deepEqual(archive.records, [hit.id])
+      }
+      assert.equal(archive.error, 'archive-unconfirmed')
+      assert.equal(archive.failurePhase, 'commit_unknown')
+      assert.ok(result.systemMessage.includes('archive-unconfirmed'))
+      assert.ok(!JSON.stringify(archive).includes('private'))
+      assert.ok(!JSON.stringify(archive).includes('unsafe phase'))
+    }
+    assert.equal(calls.filter(call => call.command === 'update').length, 1)
+    assert.equal(calls.filter(call => call.command === 'receipt').length, stage.endsWith('_health') || stage === 'queue_timeout' ? 0 : 1)
+  }
+})
+
+test('Stop refuses to persist malformed archive phase diagnostics', async t => {
+  for (const archivePhase of ['secret=value', 'x'.repeat(65), 123, null]) {
+    const options = await fixture(t)
+    options.archive = async () => { throw Object.assign(new Error('archive-unconfirmed'), { archivePhase }) }
+    await handleHook(base, options)
+    await handleHook({ ...base, hook_event_name: 'Stop' }, options)
+    const state = JSON.parse(await readFile(join(options.dataDir, 'sessions', `${keyOf(base.session_id)}.json`), 'utf8'))
+    assert.equal(Object.hasOwn(state.turns[keyOf(base.turn_id)].archive, 'failurePhase'), false)
+  }
+})
 
 test('recall injects bounded titles and archives silently only once', async t => {
   const calls = []
