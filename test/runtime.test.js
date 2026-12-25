@@ -5,7 +5,7 @@ import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHmac } from 'node:crypto'
-import { RuntimeClient } from '../vendor/respire-runtime-client.mjs'
+import { RuntimeClient, RuntimeError } from '../vendor/respire-runtime-client.mjs'
 import { runtimeCall } from '../lib/runtime.js'
 
 const id = '12345678-1234-1234-1234-123456789012'
@@ -62,6 +62,93 @@ test('M18 remember passes review_token to client.write without mutating input or
   ])
 })
 
+test('health retries once on transient 503 and tags persistent failures before submission', async t => {
+  for (const stage of ['connect_health', 'prewrite_health']) {
+    for (const recover of [false, true]) {
+      let calls = 0
+      const { client, requests } = await fixture(t, (req, res) => res.end(JSON.stringify({ id, content: 'body' })), {
+        healthHandler(req, res) {
+          calls++
+          const attempt = calls - (stage === 'prewrite_health' ? 1 : 0)
+          if ((stage === 'prewrite_health' && calls === 1) || (recover && attempt === 2)) return res.end(JSON.stringify(health))
+          res.writeHead(503, { 'Content-Type': 'application/problem+json' })
+          res.end(JSON.stringify({ code: 'busy', phase: 'store_not_ready', detail: 'Starting' }))
+        },
+      })
+      if (stage === 'prewrite_health') await client.connect()
+      const work = recover && stage === 'connect_health' ? client.connect() : client.write({ content: 'fact' })
+      if (recover) await work
+      else await assert.rejects(work, error => error.phase === stage && error.serverPhase === 'store_not_ready' && error.status === 503)
+      assert.equal(calls, stage === 'prewrite_health' ? 3 : 2)
+      assert.equal(requests.filter(req => req.method === 'POST').length, recover && stage === 'prewrite_health' ? 1 : 0)
+    }
+  }
+})
+
+test('nonretryable health and generic health requests are never retried', async t => {
+  let refuse = true
+  const { client, requests } = await fixture(t, () => assert.fail('no writes'), { healthHandler(req, res) {
+    if (!refuse) return res.end(JSON.stringify(health))
+    res.statusCode = 503
+    res.end(JSON.stringify({ code: 'busy', retryable: false }))
+  } })
+  await assert.rejects(client.connect(), error => error.phase === 'connect_health')
+  assert.equal(requests.length, 1)
+  refuse = false
+  await client.connect()
+  refuse = true
+  await assert.rejects(client.request('GET', '/v1/health'), error => error.phase === 'request')
+  assert.equal(requests.length, 3)
+})
+
+test('constructor signal cancels health backoff promptly', async t => {
+  const controller = new AbortController()
+  const { url, requests } = await fixture(t, () => assert.fail('no target call'), { healthHandler(req, res) {
+    res.statusCode = 503
+    res.end('{}')
+  } })
+  const client = new RuntimeClient({ url, signal: controller.signal })
+  const send = client._send.bind(client)
+  client._send = async (...args) => {
+    try { return await send(...args) }
+    catch (error) { setTimeout(() => controller.abort(), 10); throw error }
+  }
+  await assert.rejects(client.connect(), error => error.code === 'cancelled' && error.phase === 'connect_health')
+  assert.equal(requests.length, 1)
+})
+
+test('all JSON HTTP problems retain code, detail, server phase and request stage without retries', async t => {
+  for (const status of [404, 409, 422, 503]) {
+    for (const field of ['detail', 'title']) {
+      const problem = { code: 'memory_write_outcome_unknown', phase: 'commit_unknown', [field]: 'Problem text' }
+      const { client, requests } = await fixture(t, (req, res) => {
+        res.writeHead(status, { 'Content-Type': 'application/problem+json' })
+        res.end(JSON.stringify(problem))
+      })
+      await assert.rejects(client.write({ content: 'fact' }), error => {
+        assert.ok(error instanceof RuntimeError)
+        assert.equal(error.message, 'Problem text')
+        assert.equal(error.code, problem.code)
+        assert.equal(error.status, status)
+        assert.equal(error.phase, 'request')
+        assert.equal(error.serverPhase, problem.phase)
+        assert.deepEqual(error.problem, problem)
+        return true
+      })
+      assert.equal(requests.filter(req => req.method === 'POST').length, 1)
+    }
+  }
+  assert.equal(new RuntimeError('test', 'test').phase, null)
+  assert.equal(new RuntimeError('test', 'test', 503, { phase: 42 }).serverPhase, null)
+})
+
+test('bodyless DELETE verifies health without adding expected_scope', async t => {
+  const { client, requests } = await fixture(t, (req, res) => { res.statusCode = 204; res.end() })
+  await client.request('DELETE', `/v1/memories/${id}`)
+  assert.equal(requests.at(-1).body, undefined)
+  await client.request('DELETE', `/v1/memories/${id}`, {})
+  assert.deepEqual(requests.at(-1).body, { expected_scope: scope })
+})
 async function fixture(t, handler, options = {}) {
   const requests = []
   const server = createServer(async (request, response) => {
@@ -71,7 +158,10 @@ async function fixture(t, handler, options = {}) {
     const body = text ? JSON.parse(text) : undefined
     requests.push({ method: request.method, url: request.url, body, auth: request.headers.authorization })
     response.setHeader('Content-Type', 'application/json')
-    if (request.url === '/v1/health') return response.end(JSON.stringify(options.health?.() ?? health))
+    if (request.url === '/v1/health') {
+      if (options.healthHandler) return options.healthHandler(request, response)
+      return response.end(JSON.stringify(options.health?.() ?? health))
+    }
     await handler(request, response, body)
   })
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
