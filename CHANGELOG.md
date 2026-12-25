@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.24
+
+- Compact M18 candidates, allow prompt and recall to complete in either order, and support titleless trivial daily diaries. Verify writes by reading them back and accept `review_token` during preflight (#24).
+- Reconcile ambiguous writes by checking receipts against `operation_id`, retry pre-write health checks on transient HTTP 503 responses, and clear stale phase state (#25).
+
 ## 0.2.23
 
 - Upgrade to M18 memory governance, Runtime `candidates`/`chain`/`query-log/mark`/`expected_revision` flow, and English SSOT (#20).
