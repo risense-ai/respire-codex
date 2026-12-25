@@ -230,14 +230,15 @@ test('short ID reads unlock updates only for the returned full ID', async () => 
   const { memoryTools } = await import('../lib/archive.js')
   const { runtimeCall } = await import('../lib/runtime.js')
   const requests = [], prefixes = []
-  let target = hit.id, responseId = hit.id
+  let target = hit.id, responseId = hit.id, storedContent = 'reviewed body'
   const call = runtimeCall({
     async resolve(prefix) { prefixes.push(prefix); return { id: target } },
     async request(method, path, body) {
       requests.push({ method, path, body })
       if (path === '/v1/agent-config') return { readonly: false, memory_off: false, workspace_mode: 'normal' }
       if (path === '/v1/prompt') return { instructions: 'engine policy' }
-      return { id: responseId, content: body?.content ?? 'reviewed body' }
+      if (method === 'PATCH' && typeof body?.content === 'string') storedContent = body.content
+      return { id: responseId, content: body?.content ?? storedContent }
     },
     async recall() { return { hits: [{ memory: hit, score: hit.score }] } },
   })

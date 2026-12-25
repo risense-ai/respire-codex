@@ -11,6 +11,57 @@ import { runtimeCall } from '../lib/runtime.js'
 const id = '12345678-1234-1234-1234-123456789012'
 const scope = { account_id: 'account', instance_id: 'fixture', generation: 1, data_dir: 'isolated-fixture' }
 const health = { ...scope, status: 'ready', capabilities: ['auth.handshake.v1'] }
+
+test('M18 candidates normalize query and forward pagination, rejecting empty content before HTTP', async t => {
+  const { call, requests } = await fixture(t, (req, res) => res.end('{"merge":[]}'))
+  await call({ command: 'candidates', payload: { query: 'fact', limit: 0, cursor: '', space_id: 'space' } })
+  await call({ command: 'candidates', payload: { content: 'preferred', query: 'ignored' } })
+  await call({ command: 'candidates', payload: { content: null, query: 'fallback' } })
+  assert.deepEqual(requests.filter(req => req.method === 'POST').map(req => [req.url, req.body]), [
+    ['/v1/memories/candidates', { content: 'fact', limit: 0, cursor: '', space_id: 'space' }],
+    ['/v1/memories/candidates', { content: 'preferred' }],
+    ['/v1/memories/candidates', { content: 'fallback' }],
+  ])
+  const before = requests.length
+  for (const payload of [{}, { content: '' }, { content: '  ', query: 'ignored' }, { content: 1 }]) {
+    await assert.rejects(call({ command: 'candidates', payload }), /invalid-candidates-content/)
+  }
+  assert.equal(requests.length, before)
+})
+
+test('M18 show sends trimmed encoded review_session and archive exposes expected_revision', async t => {
+  const { memoryTools } = await import('../lib/archive.js')
+  const { call, requests } = await fixture(t, (req, res) => res.end(JSON.stringify({ id, content: 'body', evidence: { record_revision: 'rev-1' } })))
+  const session = 'review / 中文?&'
+  const shown = await memoryTools(call).run({ command: 'show', payload: { id: '12345678', review_session: `  ${session}  ` } })
+  assert.equal(shown.expected_revision, 'rev-1')
+  assert.deepEqual(requests.filter(req => req.url !== '/v1/health').map(req => [req.method, req.url]), [
+    ['GET', '/v1/memories/resolve?prefix=12345678'],
+    ['GET', `/v1/memories/${id}?review_session=${encodeURIComponent(session)}`],
+  ])
+  const before = requests.length
+  for (const review_session of ['', '  ', null, 123]) await assert.rejects(call({ command: 'show', payload: { id, review_session } }), /invalid-review-session/)
+  assert.equal(requests.length, before)
+})
+
+test('M18 remember passes review_token to client.write without mutating input or overriding tokens', async () => {
+  const writes = []
+  const call = runtimeCall({ async write(body) { writes.push(body); return { id, content: body.content } } })
+  const payloads = [
+    { content: 'fact', exact_revision: 'legacy-review', allow_root: true },
+    { content: 'fact', review_token: 'native-review' },
+    { content: 'fact', exact_revision: 'legacy-review', review_token: 'preferred-review' },
+  ]
+  const original = structuredClone(payloads)
+  for (const payload of payloads) await call({ command: 'remember', payload })
+  assert.deepEqual(payloads, original)
+  assert.deepEqual(writes, [
+    { content: 'fact', review_token: 'legacy-review', allow_root: true },
+    { content: 'fact', review_token: 'native-review' },
+    { content: 'fact', review_token: 'preferred-review' },
+  ])
+})
+
 async function fixture(t, handler, options = {}) {
   const requests = []
   const server = createServer(async (request, response) => {
@@ -201,4 +252,24 @@ test('M18 runtimeCall routes candidates, chain, expected_revision, and 422/503 P
     call({ command: 'remember', payload: { content: 'fact', importance: 'trivial' } }),
     err => err.code === 'candidate_review_required' && err.status === 422,
   )
+})
+
+test('RuntimeClient permits protocol review_token while blocking credential keys and secret values', async t => {
+  const { client, call, requests } = await fixture(t, (req, res, body) => {
+    assert.equal(req.url, '/v1/memories')
+    assert.equal(body.review_token, 'opaque-review-proof-123')
+    res.end(JSON.stringify({ id, content: body.content }))
+  })
+  const saved = await call({ command: 'remember', payload: { content: 'fact', review_token: 'opaque-review-proof-123' } })
+  assert.equal(saved.id, id)
+  const before = requests.length
+  await assert.rejects(
+    client.write({ content: 'fact', api_token: 'secret-value' }),
+    err => err.code === 'contains_secret',
+  )
+  await assert.rejects(
+    client.write({ content: 'fact', review_token: 'sk-1234567890123456' }),
+    err => err.code === 'contains_secret',
+  )
+  assert.equal(requests.length, before)
 })
