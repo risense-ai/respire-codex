@@ -118,3 +118,76 @@ test('unexpected receipts and invalid recovery readbacks retain uncertainty and 
     assert.throws(() => memory.finish('{"result":"pending","ids":[]}'), error => error.archivePhase === 'commit_unknown')
   }
 })
+
+// 归档判重只缩小请求范围，不删除 Runtime 指定的审核证据。
+test('后台默认小范围查重，保留分页与审核标记，待定原因与观察值隔离', async () => {
+  const seen = []
+  const memory = memoryTools(async input => {
+    seen.push(input)
+    if (input.command === 'candidates') return {
+      total_candidates: 211, truncated: true, next_cursor: 'private-cursor',
+      review_session: 'private-session', review_token: 'private-review', merge: [], parent: [],
+    }
+    return reply(input)
+  })
+  await memory.run({ command: 'recall', payload: { query: 'private-query' } })
+  await memory.run(read('prompt'))
+  const page = await memory.run({ command: 'candidates', payload: { content: 'private-body' } })
+  assert.equal(seen[0].payload.top_k, 3)
+  assert.equal(seen[2].payload.limit, 3)
+  assert.equal(page.review_session, 'private-session')
+  assert.equal(page.next_cursor, 'private-cursor')
+  assert.equal(page.review_token, 'private-review')
+  const pending = memory.finish('{"result":"pending","ids":[],"reason":"review_required"}')
+  assert.equal(memory.diagnostics().reason, 'unspecified')
+  assert.equal(pending.diagnostics.reason, 'review_required')
+  assert.equal(pending.diagnostics.source, 'worker')
+  assert.equal(pending.diagnostics.maxCandidates, 211)
+  assert.equal(pending.diagnostics.truncatedPages, 1)
+  assert.equal(pending.diagnostics.counts.candidates, 1)
+  assert.equal(pending.diagnostics.writes, 0)
+  assert.doesNotMatch(JSON.stringify(pending), /private-/)
+})
+
+test('超限拒绝产生可核验原因，已写后的回读不受限制', async () => {
+  const memory = memoryTools(async input => reply(input))
+  await prime(memory)
+  while (memory.commands.length < 17) await memory.run(read('show'))
+  await memory.run(read('recall'))
+  await assert.rejects(memory.run(read('recall')), /archive-review-budget/)
+  assert.equal(memory.commands.length, 18)
+  assert.equal(memory.diagnostics().reason, 'review_budget')
+  while (memory.commands.length < 23) await memory.run(read('show'))
+  await assert.rejects(memory.run({ command: 'candidates', payload: { content: 'fact' } }), /archive-review-budget/)
+  await memory.run(update)
+  await memory.run(read('show'))
+  await assert.rejects(memory.run({ ...update, payload: { ...update.payload, content: 'other' } }), /archive-budget-pending/)
+  const p = memory.finish('{"result":"pending","ids":[],"reason":"no_parent"}')
+  assert.equal(p.result, 'pending')
+  assert.equal(memory.uncertain, false)
+  assert.deepEqual(p.records, [id])
+  assert.deepEqual(p.checkedRecords, [id])
+  assert.equal(p.diagnostics.reason, 'write_budget')
+  assert.equal(p.diagnostics.source, 'plugin')
+  assert.equal(p.diagnostics.writes, 1)
+})
+
+test('未知原因不透传，保留命令统计', async () => {
+  const memory = memoryTools(async input => reply(input))
+  await prime(memory)
+  const p = memory.finish('{"result":"pending","ids":[],"reason":"TOP-SECRET"}')
+  assert.equal(p.diagnostics.reason, 'unspecified')
+  assert.doesNotMatch(JSON.stringify(p), /SECRET/)
+  assert.equal(p.diagnostics.counts.show, 1)
+})
+
+test('仅记录已知拒绝命令，不泄露参数，修正后清除', async () => {
+  const memory = memoryTools(async input => reply(input))
+  await prime(memory)
+  await assert.rejects(memory.run({ command: 'tree', payload: { from: 'private-text', depth: 3 } }), /invalid-runtime-call/)
+  const pending = memory.finish('{"result":"pending","ids":[]}')
+  assert.equal(pending.diagnostics.invalidCommand, 'tree')
+  assert.doesNotMatch(JSON.stringify(pending), /private-text/)
+  await memory.run(read('tree'))
+  assert.equal(memory.diagnostics().invalidCommand, undefined)
+})
